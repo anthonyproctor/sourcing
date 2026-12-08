@@ -10,5 +10,8 @@
   ],
   "author": {
     "name": "Anthony Proctor"
-  }
+  },
+  "license": "MIT",
+  "repository": "https://github.com/anthonyproctor/sourcing",
+  "homepage": "https://github.com/anthonyproctor/sourcing"
 }

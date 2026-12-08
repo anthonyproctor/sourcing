@@ -17,7 +17,7 @@ It runs on GitHub, with your own `gh`:
 ## Install
 
 ```sh
-claude plugin marketplace add <this repository, or a local path to it>
+claude plugin marketplace add anthonyproctor/sourcing
 claude plugin install sourcing@sourcing
 ```
 
@@ -42,3 +42,7 @@ Taking, sending back and posting each say what they will post publicly and ask b
 without Claude: `scripts/sourcing help`.
 
 Settings: `~/.config/claude-sourcing/follow` (one project per line). `CLAUDE_SOURCING_ROOT` moves where task copies go.
+
+## License
+
+MIT. See LICENSE.
