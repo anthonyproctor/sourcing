@@ -1,0 +1,14 @@
+{
+  "name": "sourcing",
+  "description": "Claude sourcing: point your own Claude at someone else's project, and let the owner decide what lands. Tasks are GitHub issues; the work goes back as a pull request for review.",
+  "version": "0.1.0",
+  "keywords": [
+    "github",
+    "collaboration",
+    "open-source",
+    "tasks"
+  ],
+  "author": {
+    "name": "Anthony Proctor"
+  }
+}

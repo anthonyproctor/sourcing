@@ -1,0 +1,14 @@
+{
+  "name": "sourcing",
+  "owner": {
+    "name": "Claude sourcing"
+  },
+  "plugins": [
+    {
+      "name": "sourcing",
+      "source": "./",
+      "description": "Point your own Claude at someone else's project, and let the owner decide what lands."
+    }
+  ],
+  "description": "Sourcing: friends' own Claude on your project, with your review."
+}

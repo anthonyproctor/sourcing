@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Claude sourcing: point your own Claude at someone else's project, and let
+# the owner decide what lands. Everything travels over GitHub, with your gh.
+#
+#   tasks are issues labelled claude-sourcing
+#   a claim is a comment starting "Taking this one on with Claude."
+#   a proposal is a pull request whose body has "Claude-sourced: closes #N"
+#
+# The same convention Project Coldfall uses, so the two work together.
+#
+#   sourcing follow owner/repo [--watch]   follow a project (and watch it on GitHub)
+#   sourcing unfollow owner/repo
+#   sourcing following
+#   sourcing tasks [owner/repo ...]         open, unclaimed tasks (default: the ones you follow)
+#   sourcing show owner/repo N              one task, in full
+#   sourcing take owner/repo N [dir]        claim it, copy the project, start a branch
+#   sourcing status                         in a task's folder: what would be sent back
+#   sourcing send-back [note]               in a task's folder: push, and open the proposal
+#   sourcing post owner/repo "title" "body" (owners) post a task
+#   sourcing proposals owner/repo           (owners) proposals waiting for review
+set -euo pipefail
+
+LABEL="claude-sourcing"
+MARKER="Claude-sourced"
+CLAIM="Taking this one on with Claude."
+CONF_DIR="${CLAUDE_SOURCING_HOME:-$HOME/.config/claude-sourcing}"
+FOLLOW="$CONF_DIR/follow"
+ROOT="${CLAUDE_SOURCING_ROOT:-$HOME/Code/claude-sourcing}"
+GH="${CLAUDE_SOURCING_GH:-gh}"
+export GH_PROMPT_DISABLED=1 NO_COLOR=1 GIT_TERMINAL_PROMPT=0
+
+die() { echo "sourcing: $*" >&2; exit 1; }
+need_repo() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$1" != *"/.."* && "$1" != *"/." ]] || die "name a project as owner/repo (got '${1:-}')"
+}
+need_num() { [[ "${1:-}" =~ ^[0-9]+$ ]] || die "name a task by its number (got '${1:-}')"; }
+command -v "$GH" >/dev/null 2>&1 || die "needs GitHub's gh, signed in (https://cli.github.com)"
+
+slug() { # lower case, letters and digits, dashes between, at most $2 long
+  local s; s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' | cut -c1-"$2")
+  printf '%s' "${s%-}"
+}
+
+me() { "$GH" api user --jq .login; }
+
+# Open tasks with who has taken them: assignees, or a claim comment.
+list_tasks() { # repo
+  "$GH" issue list --repo "$1" --label "$LABEL" --state open --limit 50 \
+    --json number,title,author,assignees,comments \
+    --jq ".[] | [.number, .title, .author.login, ([.assignees[].login] + [.comments[] | select(.body | startswith(\"$CLAIM\")) | .author.login] | unique | join(\",\"))] | @tsv"
+}
+
+cmd_follow() {
+  need_repo "${1:-}"; mkdir -p "$CONF_DIR"; touch "$FOLLOW"
+  grep -qixF "$1" "$FOLLOW" || echo "$1" >> "$FOLLOW"
+  echo "Following $1."
+  if [[ "${2:-}" == "--watch" ]]; then
+    "$GH" api --method PUT "repos/$1/subscription" -F subscribed=true -F ignored=false >/dev/null \
+      && echo "Watching $1 on GitHub too: new tasks reach you by GitHub's email and app." \
+      || echo "Couldn't watch $1 on GitHub."
+  fi
+}
+
+cmd_unfollow() {
+  need_repo "${1:-}"; [[ -f "$FOLLOW" ]] || { echo "Not following $1."; return; }
+  grep -vixF "$1" "$FOLLOW" > "$FOLLOW.tmp" || true; mv "$FOLLOW.tmp" "$FOLLOW"
+  echo "No longer following $1."
+}
+
+cmd_following() { [[ -s "$FOLLOW" ]] && cat "$FOLLOW" || echo "Not following any project. sourcing follow owner/repo"; }
+
+cmd_tasks() {
+  local repos=("$@") who; who=$(me)
+  if [[ ${#repos[@]} -eq 0 ]]; then
+    [[ -s "$FOLLOW" ]] || die "not following any project: sourcing follow owner/repo, or name one"
+    while IFS= read -r r; do [[ -n "$r" ]] && repos+=("$r"); done < "$FOLLOW"
+  fi
+  for r in "${repos[@]}"; do
+    need_repo "$r"
+    local out shown=0
+    out=$(list_tasks "$r") || { echo "$r: couldn't ask GitHub"; continue; }
+    echo "$r:"
+    while IFS=$'\t' read -r n title author takers; do
+      [[ -z "${n:-}" ]] && continue
+      [[ "$author" == "$who" ]] && continue                       # your own task
+      if [[ -n "$takers" && ",$takers," != *",$who,"* ]]; then continue; fi   # someone else has it
+      echo "  #$n  $title" ; shown=1
+    done <<< "$out"
+    [[ $shown == 1 ]] || echo "  no open tasks"
+  done
+}
+
+cmd_show() {
+  need_repo "${1:-}"; need_num "${2:-}"
+  "$GH" issue view "$2" --repo "$1" --json number,title,body,url,author \
+    --jq '"#\(.number) \(.title)\n\(.url)\nposted by \(.author.login)\n\n\(.body)"'
+}
+
+cmd_take() {
+  need_repo "${1:-}"; need_num "${2:-}"
+  local repo=$1 n=$2 dir title branch remote=origin perm
+  title=$("$GH" issue view "$n" --repo "$repo" --json title,state --jq 'select(.state=="OPEN") | .title')
+  [[ -n "$title" ]] || die "$repo#$n isn't an open task"
+  dir=${3:-"$ROOT/${repo//\//-}-$n"}
+  [[ -e "$dir" ]] && die "$dir is already there"
+  mkdir -p "$(dirname "$dir")"
+  "$GH" repo clone "$repo" "$dir" >/dev/null 2>&1 || die "couldn't copy $repo"
+  perm=$(cd "$dir" && "$GH" repo view "$repo" --json viewerPermission --jq .viewerPermission 2>/dev/null || true)
+  case "$perm" in ADMIN|MAINTAIN|WRITE) ;; *)
+    (cd "$dir" && "$GH" repo fork --remote --remote-name fork >/dev/null 2>&1) || die "couldn't fork $repo to your GitHub"
+    remote=fork ;;
+  esac
+  branch="claude-sourcing/$n"; local s; s=$(slug "$title" 40); [[ -n "$s" ]] && branch="$branch-$s"
+  git -C "$dir" checkout -q -b "$branch"
+  git -C "$dir" config claude-sourcing.repo "$repo"
+  git -C "$dir" config claude-sourcing.task "$n"
+  git -C "$dir" config claude-sourcing.title "$title"
+  git -C "$dir" config claude-sourcing.remote "$remote"
+  "$GH" issue comment "$n" --repo "$repo" \
+    --body "$CLAIM The work will come back as a pull request for review." >/dev/null || die "copied it, but couldn't say so on the issue"
+  echo "Took $repo#$n: $title"
+  echo "Folder: $dir"
+  echo "Branch: $branch (push goes to $remote)"
+  echo "Do the task there and commit to this branch. Then: sourcing send-back"
+}
+
+in_task() {
+  repo=$(git config claude-sourcing.repo 2>/dev/null) || die "not in a task's folder (sourcing take makes one)"
+  n=$(git config claude-sourcing.task); title=$(git config claude-sourcing.title)
+  remote=$(git config claude-sourcing.remote); branch=$(git branch --show-current)
+}
+
+cmd_status() {
+  in_task
+  local base; base=$(git merge-base HEAD origin/HEAD 2>/dev/null || true)
+  echo "Task $repo#$n: $title"
+  echo "Branch $branch, pushes to $remote"
+  echo "Commits:"; git log --format='  %s' "${base:+$base..}HEAD"
+  [[ -n "$(git status --porcelain)" ]] && echo "Not yet committed: $(git status --porcelain | wc -l | tr -d ' ') file(s)" || true
+}
+
+cmd_send_back() {
+  in_task
+  local note="${*:-}" base head who body url
+  base=$(git merge-base HEAD origin/HEAD 2>/dev/null || true)
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git add -A; git commit -q -m "Task #$n: $title"
+  elif [[ -z "$(git log --format=%h "${base:+$base..}HEAD")" ]]; then
+    die "nothing to send yet: no commits and no changes on $branch"
+  fi
+  git push -q -u "$remote" "$branch" || die "couldn't push $branch"
+  head=$branch
+  if [[ "$remote" == fork ]]; then who=$(me); head="$who:$branch"; fi
+  body="$MARKER: closes #$n"$'\n\n'
+  [[ -n "$note" ]] && body+="$note"$'\n\n'
+  body+=$'---\n'"Worked on with Claude for task #$n, and sent back for review. It lands only if you merge it."
+  url=$("$GH" pr create --repo "$repo" --head "$head" --title "$title" --body "$body") || die "pushed, but couldn't open the pull request"
+  echo "Sent back: $url"
+}
+
+cmd_post() {
+  need_repo "${1:-}"; [[ -n "${2:-}" ]] || die "give the task a title"
+  local foot=$'\n\n---\nPosted for Claude sourcing: take it on with your own Claude, and send the work back as a pull request for the owner to review.'
+  "$GH" label create "$LABEL" --repo "$1" --color D97757 \
+    --description "A task anyone's Claude can take on (Claude sourcing)" --force >/dev/null 2>&1 || true
+  "$GH" issue create --repo "$1" --title "$2" --body "${3:-}$foot" --label "$LABEL"
+}
+
+cmd_proposals() {
+  need_repo "${1:-}"
+  local out
+  out=$("$GH" pr list --repo "$1" --state open --limit 50 --search "\"$MARKER\" in:body" \
+    --json number,title,author,url,isDraft,body \
+    --jq ".[] | select(.body | contains(\"$MARKER\")) | select(.isDraft | not) | \"  #\(.number)  \(.title)  from \(.author.login)  \(.url)\"")
+  [[ -n "$out" ]] && { echo "$1:"; echo "$out"; } || echo "$1: no proposals waiting"
+}
+
+sub=${1:-help}; shift || true
+case "$sub" in
+  follow) cmd_follow "$@" ;;
+  unfollow) cmd_unfollow "$@" ;;
+  following) cmd_following ;;
+  tasks) cmd_tasks "$@" ;;
+  show) cmd_show "$@" ;;
+  take) cmd_take "$@" ;;
+  status) cmd_status ;;
+  send-back) cmd_send_back "$@" ;;
+  post) cmd_post "$@" ;;
+  proposals) cmd_proposals "$@" ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
